@@ -1,0 +1,7 @@
+# Dépendances et fichiers générés (à recréer avec npm install / pip install / mvn)
+node_modules/
+venv/
+.venv/
+target/
+__pycache__/
+*.log

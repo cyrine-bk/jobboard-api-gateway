@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  POM agrégateur : permet d'ouvrir/charger tous les projets Java du backend
+  en une seule fois dans IntelliJ (clic droit sur ce pom.xml > Add as Maven Project).
+  Chaque module garde son propre parent Spring Boot et ses propres versions.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>tn.esprit</groupId>
+    <artifactId>jobboard-backend</artifactId>
+    <version>1.0.0</version>
+    <packaging>pom</packaging>
+    <name>jobboard-backend</name>
+
+    <modules>
+        <module>discovery</module>
+        <module>gateway</module>
+        <module>microservices/candidat</module>
+        <module>microservices/job</module>
+        <module>microservices/canditature</module>
+    </modules>
+</project>
