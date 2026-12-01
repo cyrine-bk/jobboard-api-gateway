@@ -35,7 +35,7 @@ public class GatewayApplication {
                 .route("job", r -> r.path("/api/jobs/**", "/api/categories/**")
                         .uri("lb://job"))
                 .route("candidature", r -> r.path("/mic3/**")
-                        .uri("lb://candidature"))
+                        .uri("lb://canditature"))
                 .route("meeting", r -> r.path("/api/meetings/**")
                         .uri("lb://meeting"))
                 .route("notification", r -> r.path("/api/notifications/**")

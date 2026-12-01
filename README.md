@@ -321,6 +321,160 @@ public class GatewayApplication { ... }
 | Dynamique `lb://candidat` | ✅ Oui | Pas besoin de connaître l'URL exacte, load balancing entre instances | Dépendance à Eureka, temps de découverte initial |
 | Statique `http://localhost:8081` | ❌ Non | Simple et rapide, fonctionne sans Eureka | Si l'IP ou le port change, la Gateway ne trouve plus le service |
 
+## 🔗 Communication synchrone avec Eureka et OpenFeign
+
+Le microservice **candidature** permet à un candidat de **postuler à une offre**. Une candidature relie un candidat et un job, mais ces deux objets n'appartiennent pas à candidature : ils sont stockés par **candidat** (H2) et **job** (MySQL). Candidature les demande donc par HTTP avec **OpenFeign**, en appelant les services **par leur nom Eureka**, sans URL ni port écrits en dur.
+
+### Objectifs
+- ✅ Déclarer des clients OpenFeign (`CandidatClient`, `JobClient`) qui appellent les services par leur nom Eureka.
+- ✅ Convertir les réponses JSON des autres microservices en DTO Java (records).
+- ✅ Implémenter la gestion des candidatures avec ses règles métier.
+- ✅ Gérer les erreurs de communication distante (404, 409, 502, 503).
+
+### ⚙️ Configuration de candidature
+- Spring Boot **3.2.5** et Spring Cloud **2023.0.4** (mêmes versions que job).
+- Dépendances : `spring-boot-starter-web`, `spring-boot-starter-data-jpa`, `spring-boot-starter-validation`, `spring-cloud-starter-netflix-eureka-client`, `spring-cloud-starter-openfeign`, `h2`.
+- `@EnableFeignClients` sur `CanditatureApplication`.
+- Nom Eureka : `spring.application.name=canditature` → **CANDITATURE** dans le dashboard. La route de la Gateway pointe donc vers `lb://canditature`.
+
+```properties
+# afficher chaque appel Feign dans la console
+spring.cloud.openfeign.client.config.default.logger-level=basic
+logging.level.esprit.canditature.feignClient=DEBUG
+spring.cloud.openfeign.client.config.default.connect-timeout=2000
+spring.cloud.openfeign.client.config.default.read-timeout=3000
+```
+
+### 📡 Clients OpenFeign
+```java
+@FeignClient(name = "CANDIDAT")
+public interface CandidatClient {
+    @GetMapping("/mic1/candidates/{id}")
+    Candidate findById(@PathVariable("id") Long id);
+}
+
+@FeignClient(name = "JOB")
+public interface JobClient {
+    @GetMapping("/api/jobs/{id}")
+    JobDto findById(@PathVariable("id") Long id);
+}
+```
+Les DTO reprennent exactement les clés du JSON renvoyé par les services : `Candidate(id, firstname, lastname, email, address)`, `Address(id, street, houseNumber, zipCode, candidateId)` et `JobDto(id, name, description, available, date)`.
+
+### 🗃️ Entité `Application`
+| Champ | Type | Remarque |
+|---|---|---|
+| `id` | Long | Clé primaire |
+| `candidateId` | Long | Identifiant d'un candidat de CANDIDAT (pas de `@ManyToOne`) |
+| `jobId` | Long | Identifiant d'un job de JOB (pas de `@ManyToOne`) |
+| `motivation` | String | Obligatoire |
+| `applicationDate` | LocalDate | Facultative, date du jour par défaut |
+
+Contrainte d'unicité sur le couple **(candidateId, jobId)**.
+
+### 📏 Règles métier lors d'une création
+| Règle | Vérification | Code si non respectée |
+|---|---|---|
+| 1 | Le candidat existe (appel `CandidatClient`) | 404 Not Found |
+| 2 | Le job existe (appel `JobClient`) | 404 Not Found |
+| 3 | Le job est disponible (`available = true`) | 409 Conflict |
+| 4 | Un candidat ne postule qu'une fois au même job | 409 Conflict |
+| 5 | `applicationDate` n'est pas dans le futur | 400 Bad Request |
+
+Les règles **locales** (5 et 4) sont vérifiées en premier : si elles échouent, inutile d'appeler candidat et job.
+
+### 🌐 API REST
+| Méthode | URL | Description |
+|---|---|---|
+| GET | `/mic3/candidature/applications` | Liste des candidatures (filtres optionnels `candidateId`, `jobId`) |
+| GET | `/mic3/candidature/applications/{id}` | Une candidature enrichie avec le candidat et le job (2 appels Feign) |
+| POST | `/mic3/candidature/applications` | Postuler à un job (règles 1 à 5) |
+| PUT | `/mic3/candidature/applications/{id}` | Modifier la motivation ou la date |
+| DELETE | `/mic3/candidature/applications/{id}` | Retirer une candidature |
+| GET | `/mic3/candidature/candidat/{id}` | Démonstration : candidat récupéré via Feign |
+
+Swagger UI de candidature : http://localhost:8085/swagger-ui.html
+
+Exemple de requête POST :
+```json
+{
+  "candidateId": 1,
+  "jobId": 1,
+  "motivation": "Je suis très intéressée par ce poste de développeur Spring Boot."
+}
+```
+
+### 🚨 Gestion des erreurs distantes (`GlobalExceptionHandler`)
+| Situation | Exception | Réponse de candidature |
+|---|---|---|
+| Candidat ou job introuvable | `FeignException.NotFound` | 404 Not Found |
+| Service arrêté ou absent d'Eureka | `RetryableException` / `FeignException` | 503 Service Unavailable |
+| Réponse JSON illisible pour le DTO | `DecodeException` | 502 Bad Gateway |
+
+Les codes 400 et 409 sont des **décisions métier** de candidature ; les codes 404, 502 et 503 traduisent **ce qui s'est passé chez un autre service**.
+
+### 🧪 Tests réalisés
+Ordre de démarrage : MySQL, Eureka Server, candidat et job, puis candidature (attendre que CANDIDAT et JOB apparaissent dans Eureka). Les requêtes POST ont été envoyées depuis le Swagger de candidature.
+
+| N° | Scénario | Résultat attendu | Résultat obtenu |
+|---|---|---|---|
+| 1 | Postuler avec un candidat et un job existants | 201 Created | ✅ 201 |
+| 2 | Postuler une deuxième fois au même job | 409 Conflict | ✅ 409 « Le candidat 2 a deja postule au job 1 » |
+| 3 | Fermer le job 2 (`PATCH /api/jobs/2/availability?available=false`) puis postuler | 409 Conflict | ✅ 409 « Le job 2 n'est plus disponible » |
+| 4 | Postuler avec un `candidateId` inexistant (99) | 404 Not Found | ✅ 404 « Candidat 99 introuvable » |
+| 5 | Arrêter candidat, attendre son retrait d'Eureka, puis postuler | 503 Service Unavailable | ✅ 503 |
+| 6 | Observer dans la console de candidature les lignes `---> GET http://CANDIDAT/…` | Appels Feign visibles | ✅ |
+
+### 📸 Captures
+
+**Dashboard Eureka : CANDIDAT, JOB et CANDITATURE**
+
+![Eureka](documentation/captures/openfeign-eureka.png)
+
+**Démonstration : candidat récupéré par candidature via OpenFeign (`/mic3/candidature/candidat/2`)**
+
+![Démo Feign](documentation/captures/openfeign-demo-candidat.png)
+
+**Test 1 : POST réussi (201 Created), réponse enrichie avec le candidat et le job**
+
+![POST 201](documentation/captures/openfeign-post-201.png)
+
+**Test 2 : deuxième candidature au même job (409 Conflict)**
+
+![409 doublon](documentation/captures/openfeign-409.png)
+
+**Test 3 : fermeture du job 2 sur le microservice job**
+
+![Job fermé](documentation/captures/openfeign-job-ferme.png)
+
+**Test 3 : candidature à un job fermé (409 Conflict)**
+
+![409 job fermé](documentation/captures/openfeign-409-job-ferme.png)
+
+**Test 4 : candidat inexistant (404 Not Found)**
+
+![404](documentation/captures/openfeign-404.png)
+
+**Test 5 : CANDIDAT retiré d'Eureka après son arrêt**
+
+![Candidat arrêté](documentation/captures/openfeign-candidat-arrete.png)
+
+**Test 5 : candidature avec le service candidat arrêté (503 Service Unavailable)**
+
+![503](documentation/captures/openfeign-503.png)
+
+**Test 6 : appels Feign dans la console de candidature**
+
+![Logs Feign](documentation/captures/openfeign-logs.png)
+
+**Liste des candidatures (`GET /applications`, sans appel distant)**
+
+![Liste](documentation/captures/openfeign-liste.png)
+
+**Candidature enrichie (`GET /applications/1`, 2 appels Feign)**
+
+![Candidature enrichie](documentation/captures/openfeign-get-enrichi.png)
+
 ## 🚀 Lancement du Projet
 
 ### Ordre de démarrage
@@ -368,11 +522,11 @@ JobBoard/
 |   |-- microservices/
 |   |   |-- candidat/                 # Spring Boot - H2 (port 8081)
 |   |   |-- job/                      # Spring Boot - MySQL (port 8082)
-|   |   |-- canditature/              # Spring Boot (port 8085)
+|   |   |-- canditature/              # Spring Boot - H2, OpenFeign (port 8085)
 |   |   |-- meeting/                  # Node.js / Express (port 8083)
 |   |   |-- notification/             # Python / FastAPI (port 8084)
 |-- documentation/
-|   |-- captures/                     # Captures des ateliers 1, 2 et 3 (Eureka, Actuator, Gateway)
+|   |-- captures/                     # Captures des ateliers (Eureka, Actuator, Gateway, OpenFeign)
 |   |-- diagrams/                     # Architecture et diagrammes de classes
 |-- Scenario_MicroService_explicatif.mp4
 |-- README.md                         # Ce fichier
