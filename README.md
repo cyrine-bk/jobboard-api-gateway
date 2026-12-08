@@ -475,9 +475,168 @@ Ordre de démarrage : MySQL, Eureka Server, candidat et job, puis candidature (a
 
 ![Candidature enrichie](documentation/captures/openfeign-get-enrichi.png)
 
+## 🐇 Communication asynchrone avec RabbitMQ
+
+Lorsqu'une nouvelle offre est créée et sauvegardée dans MySQL, le microservice **job** publie un message texte dans RabbitMQ. Le microservice **candidat** consomme ce message et affiche une notification dans sa console. Les deux microservices ne s'appellent pas directement : ils communiquent uniquement à travers la queue **`jobQueue`**.
+
+```
+POST /api/jobs ──► job (JobService.create)
+                     │ 1. sauvegarde MySQL
+                     │ 2. JobProducer.envoyerNotification()
+                     ▼
+              RabbitMQ : jobQueue
+                     │
+                     ▼
+           candidat (JobConsumer) ──► notification dans la console
+```
+
+### 🛠️ Installation de RabbitMQ
+- Erlang **29.1.3** puis RabbitMQ Server **4.4.1** (Windows).
+- Activation de l'interface web et démarrage du service (dans *RabbitMQ Command Prompt (sbin dir)*, en administrateur) :
+  ```
+  rabbitmq-plugins enable rabbitmq_management
+  rabbitmq-service start
+  rabbitmqctl status
+  ```
+- Interface d'administration : http://localhost:15672 (guest / guest).
+
+> **Problème rencontré :** `rabbitmqctl status` renvoyait « TCP connection succeeded but Erlang distribution failed ». Le service Windows et les outils en ligne de commande n'utilisaient pas le même cookie Erlang. Solution : copier le cookie du service dans le dossier utilisateur puis redémarrer RabbitMQ :
+> ```
+> copy /Y C:\Windows\System32\config\systemprofile\.erlang.cookie %USERPROFILE%\.erlang.cookie
+> rabbitmq-service stop
+> rabbitmq-service start
+> ```
+
+![RabbitMQ Overview](documentation/captures/rabbitmq-overview.png)
+
+### ⚙️ Configuration (job et candidat)
+Dépendance ajoutée dans les deux `pom.xml` :
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-amqp</artifactId>
+</dependency>
+```
+Propriétés ajoutées dans les deux `application.properties` :
+```properties
+spring.rabbitmq.host=localhost
+spring.rabbitmq.port=5672
+spring.rabbitmq.username=guest
+spring.rabbitmq.password=guest
+```
+
+### 📥 Candidat : déclaration de la queue et consommateur
+```java
+@Configuration
+public class RabbitMQConfig {
+    public static final String JOB_QUEUE = "jobQueue";
+
+    @Bean
+    public Queue jobQueue() {
+        return new Queue(JOB_QUEUE, true); // queue durable
+    }
+}
+```
+```java
+@Service
+public class JobConsumer {
+    @RabbitListener(queues = RabbitMQConfig.JOB_QUEUE)
+    public void recevoirNotification(String message) {
+        System.out.println("===========================");
+        System.out.println("    NOUVELLE NOTIFICATION   ");
+        System.out.println("===========================");
+        System.out.println(message);
+        System.out.println("===========================");
+    }
+}
+```
+
+### 📤 Job : producteur et intégration dans `create()`
+```java
+@Service
+public class JobProducer {
+    private final RabbitTemplate rabbitTemplate;
+
+    public JobProducer(RabbitTemplate rabbitTemplate) {
+        this.rabbitTemplate = rabbitTemplate;
+    }
+
+    public void envoyerNotification(String message) {
+        rabbitTemplate.convertAndSend("jobQueue", message);
+        System.out.println("Notification envoyée à RabbitMQ : " + message);
+    }
+}
+```
+```java
+public JobResponse create(JobRequest request) {
+    Job job = new Job();
+    JobMapper.updateEntity(job, request, categoryService.getCategory(request.categoryId()));
+    Job savedJob = jobRepository.save(job);                                       // MySQL
+    String message = "Nouvelle offre disponible : " + savedJob.getName();
+    jobProducer.envoyerNotification(message);                                     // RabbitMQ
+    return JobMapper.toResponse(savedJob);
+}
+```
+Dans le test d'intégration de job, `JobProducer` est remplacé par un `@MockBean` : les tests n'ont pas besoin que RabbitMQ soit démarré.
+
+### 🧪 Tests réalisés
+Ordre de démarrage : RabbitMQ, MySQL, Eureka Server, **candidat** (il déclare `jobQueue`), puis **job**. Les offres ont été créées depuis le Swagger de job (`POST /api/jobs`).
+
+Exemple de corps pour le POST :
+```json
+{
+  "name": "Développeur Java",
+  "description": "Développement de microservices",
+  "available": true,
+  "date": "2026-12-08",
+  "categoryId": 1
+}
+```
+
+| N° | Scénario | Résultat attendu | Résultat obtenu |
+|---|---|---|---|
+| 1 | Créer l'offre « Développeur Java » | Offre sauvegardée dans MySQL et message publié | ✅ `insert into job` puis `Notification envoyée à RabbitMQ : Nouvelle offre disponible : Développeur Java` |
+| 2 | Console de candidat | `NOUVELLE NOTIFICATION` puis le message | ✅ notification reçue |
+| 3 | Interface RabbitMQ | Queue `jobQueue` durable avec 1 consommateur | ✅ durable = true, Consumers = 1, Ready = 0 |
+| 4 | Arrêter candidat puis créer des offres « Développeur Angular » | Messages en attente dans `jobQueue` | ✅ Ready = 2, Consumers = 0 (deux offres créées) |
+| 5 | Redémarrer candidat | Les messages en attente sont consommés | ✅ 2 notifications affichées au démarrage, Ready = 0, Consumers = 1 |
+
+Le test 4 montre l'intérêt de la communication asynchrone : job a pu publier ses messages même si candidat était arrêté. RabbitMQ les a gardés dans la queue jusqu'au redémarrage de candidat.
+
+### 📸 Captures
+
+**Console de job : offre sauvegardée dans MySQL puis message publié**
+
+![Console job](documentation/captures/rabbitmq-console-job.png)
+
+**Console de candidat : notification reçue**
+
+![Console candidat](documentation/captures/rabbitmq-console-candidat.png)
+
+**Interface RabbitMQ : la queue jobQueue (durable, 1 consommateur)**
+
+![Queue jobQueue](documentation/captures/rabbitmq-queue.png)
+
+![Consumers](documentation/captures/rabbitmq-queue-consumers.png)
+
+**Candidat arrêté : 2 messages en attente dans la queue (Ready = 2, Consumers = 0)**
+
+![Messages en attente](documentation/captures/rabbitmq-ready.png)
+
+**Candidat redémarré : les 2 messages en attente sont consommés au démarrage**
+
+![Redémarrage 1](documentation/captures/rabbitmq-redemarrage-1.png)
+
+![Redémarrage 2](documentation/captures/rabbitmq-redemarrage-2.png)
+
+**Après le redémarrage : la queue est vide (Ready = 0, Consumers = 1)**
+
+![Après redémarrage](documentation/captures/rabbitmq-apres-redemarrage.png)
+
 ## 🚀 Lancement du Projet
 
 ### Ordre de démarrage
+0. 🐇 **RabbitMQ** (service Windows démarré, http://localhost:15672).
 1. 🐬 **MySQL** (XAMPP ou WAMP), nécessaire pour Job.
 2. 🧭 **Eureka Server** : `DiscoveryApplication`
 3. 🚪 **API Gateway** : `GatewayApplication` (port 8888)

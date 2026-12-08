@@ -1,10 +1,12 @@
 package com.awd.job;
 
+import com.awd.job.producer.JobProducer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.MediaType;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.web.servlet.MockMvc;
@@ -23,6 +25,10 @@ class JobApiIntegrationTest {
 
     @Autowired
     private ObjectMapper mapper;
+
+    // pas besoin de RabbitMQ pendant les tests : l'envoi de la notification est simule
+    @MockBean
+    private JobProducer jobProducer;
 
     private long post(String url, String body) throws Exception {
         String json = mvc.perform(post(url).contentType(MediaType.APPLICATION_JSON).content(body))
